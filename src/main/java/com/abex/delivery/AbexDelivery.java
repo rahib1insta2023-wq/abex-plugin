@@ -174,6 +174,11 @@ public class AbexDelivery extends JavaPlugin {
             final String playerName = (username != null && !username.isEmpty()) ? username : "Player";
             String storeName = jsonValue(data, "storeName");
             final String store = (storeName != null && !storeName.isEmpty()) ? storeName : storeId;
+
+            // ✅ NEW: Item names collect
+            List<String> itemNames = extractStringArray(data, "itemNames");
+            final String itemsText = itemNames.isEmpty() ? "Unknown" : String.join(", ", itemNames);
+
             final String finalDeliveryId = deliveryId;
 
             processedIds.add(deliveryId);
@@ -199,6 +204,7 @@ public class AbexDelivery extends JavaPlugin {
                 Bukkit.broadcastMessage("§8§m                                                        ");
                 Bukkit.broadcastMessage("§f  §b§l▶ §fPlayer: §e§l" + playerName);
                 Bukkit.broadcastMessage("§f  §b§l▶ §fStore:  §a§l" + store);
+                Bukkit.broadcastMessage("§f  §b§l▶ §fItem:   §d§l" + itemsText);
                 Bukkit.broadcastMessage("§f  §b§l▶ §a§lSay §e§lGG §a§lfor §e§l" + playerName + " §a§l!");
                 Bukkit.broadcastMessage("§8§m                                                        ");
                 Bukkit.broadcastMessage("");
@@ -213,7 +219,7 @@ public class AbexDelivery extends JavaPlugin {
     }
 
     // ═══════════════════════════════════════════════
-    // ✅ FIXED: markDeliveredRTDB — PATCH → PUT
+    // markDeliveredRTDB — PATCH → PUT
     // ═══════════════════════════════════════════════
     private void markDeliveredRTDB(String deliveryId) {
         try {
@@ -446,7 +452,7 @@ public class AbexDelivery extends JavaPlugin {
     }
 
     // ═══════════════════════════════════════════════
-    // SETUP ENTRY
+    // SETUP ENTRY (Firestore REST)
     // ═══════════════════════════════════════════════
     private boolean createSetupEntry() {
         try {
