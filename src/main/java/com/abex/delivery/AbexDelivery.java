@@ -18,15 +18,19 @@ public class AbexDelivery extends JavaPlugin {
 
     private static final String API_KEY = "AIzaSyDUNJFGmKxu3HFvdW_kQczHLzuwefOQo04";
     private static final String PROJECT_ID = "abex-786e7";
+    private static final String RTDB_URL = "https://abex-786e7-default-rtdb.asia-southeast1.firebasedatabase.app";
 
     private String email, password, storeId, ownerUID;
-    private int interval = 120;
     private String idToken, refreshToken;
     private long tokenExpiry = 0;
 
     private String setupCode = null;
     private boolean isSetupMode = false;
     private int setupPollCount = 0;
+
+    private volatile boolean streaming = false;
+    private Thread streamThread = null;
+    private Set<String> processedIds = Collections.synchronizedSet(new HashSet<>());
 
     @Override
     public void onEnable() {
@@ -46,17 +50,191 @@ public class AbexDelivery extends JavaPlugin {
             getLogger().warning("========================================");
             return;
         }
-        startDeliveryPolling();
+        startRTDBStream();
         getLogger().info("========================================");
         getLogger().info(" AbexDelivery connected to store: " + storeId);
+        getLogger().info(" Mode: RTDB Realtime Streaming (instant)");
         getLogger().info("========================================");
     }
 
-    private void startDeliveryPolling() {
-        Bukkit.getScheduler().runTaskTimerAsynchronously(this, this::pollDeliveries,
-                20L * 10, 20L * interval);
+    // ═══════════════════════════════════════════════
+    // RTDB SSE STREAMING (Instant delivery, 0 idle cost)
+    // ═══════════════════════════════════════════════
+    private void startRTDBStream() {
+        stopRTDBStream();
+        streaming = true;
+        streamThread = new Thread(this::streamLoop, "AbexRTDB-Stream");
+        streamThread.setDaemon(true);
+        streamThread.start();
     }
 
+    private void stopRTDBStream() {
+        streaming = false;
+        if (streamThread != null) {
+            streamThread.interrupt();
+            streamThread = null;
+        }
+    }
+
+    private void streamLoop() {
+        while (streaming && !Thread.currentThread().isInterrupted()) {
+            try {
+                if (!refreshTokenIfNeeded()) {
+                    Thread.sleep(15000);
+                    continue;
+                }
+                String urlStr = RTDB_URL + "/deliveries/" + ownerUID + ".json?auth=" + idToken;
+                URL url = new URL(urlStr);
+                HttpURLConnection c = (HttpURLConnection) url.openConnection();
+                c.setRequestMethod("GET");
+                c.setRequestProperty("Accept", "text/event-stream");
+                c.setRequestProperty("Cache-Control", "no-cache");
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(0);
+
+                int code = c.getResponseCode();
+                if (code != 200) {
+                    getLogger().warning("RTDB stream HTTP " + code + " — retrying in 20s");
+                    Thread.sleep(20000);
+                    continue;
+                }
+
+                getLogger().info("🎧 RTDB stream connected (instant delivery active)");
+
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    String eventType = null;
+                    StringBuilder dataBuf = new StringBuilder();
+
+                    while (streaming && (line = reader.readLine()) != null) {
+                        if (line.isEmpty()) {
+                            if (eventType != null && dataBuf.length() > 0) {
+                                handleSSEEvent(eventType, dataBuf.toString());
+                            }
+                            eventType = null;
+                            dataBuf.setLength(0);
+                            continue;
+                        }
+                        if (line.startsWith("event: ")) {
+                            eventType = line.substring(7).trim();
+                        } else if (line.startsWith("data: ")) {
+                            if (dataBuf.length() > 0) dataBuf.append("\n");
+                            dataBuf.append(line.substring(6));
+                        }
+                    }
+                }
+                getLogger().warning("RTDB stream disconnected — reconnecting...");
+                Thread.sleep(3000);
+
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (Exception e) {
+                if (streaming) {
+                    getLogger().warning("Stream error: " + e.getMessage() + " — retry in 10s");
+                    try { Thread.sleep(10000); } catch (InterruptedException ignored) { break; }
+                }
+            }
+        }
+    }
+
+    private void handleSSEEvent(String eventType, String data) {
+        try {
+            if ("keep-alive".equals(eventType)) return;
+            if ("cancel".equals(eventType) || "auth_revoked".equals(eventType)) {
+                idToken = null;
+                return;
+            }
+            String path = jsonValue(data, "path");
+            if (path == null) return;
+
+            String deliveryId = null;
+            if (!path.equals("/") && path.length() > 1) {
+                String trimmed = path.startsWith("/") ? path.substring(1) : path;
+                if (trimmed.contains("/")) {
+                    trimmed = trimmed.substring(0, trimmed.indexOf("/"));
+                }
+                deliveryId = trimmed;
+            }
+
+            if (deliveryId == null || deliveryId.isEmpty()) return;
+            if (processedIds.contains(deliveryId)) return;
+
+            Boolean delivered = extractBoolean(data, "delivered");
+            if (delivered != null && delivered) {
+                processedIds.add(deliveryId);
+                return;
+            }
+
+            List<String> cmds = extractStringArray(data, "commands");
+            if (cmds.isEmpty()) return;
+
+            String username = jsonValue(data, "username");
+            final String playerName = (username != null && !username.isEmpty()) ? username : "Player";
+            String storeName = jsonValue(data, "storeName");
+            final String store = (storeName != null && !storeName.isEmpty()) ? storeName : storeId;
+            final String finalDeliveryId = deliveryId;
+
+            processedIds.add(deliveryId);
+
+            Bukkit.getScheduler().runTask(this, () -> {
+                for (String raw : cmds) {
+                    String cmd = raw.startsWith("/") ? raw.substring(1) : raw;
+                    cmd = cmd.replace("{player}", playerName);
+                    try { Bukkit.dispatchCommand(Bukkit.getConsoleSender(), cmd); }
+                    catch (Exception ex) { getLogger().warning("Cmd failed: " + cmd); }
+                }
+
+                for (Player p : Bukkit.getOnlinePlayers()) {
+                    try {
+                        p.playSound(p.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.0f);
+                        p.playSound(p.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 1.0f, 1.5f);
+                    } catch (Exception ignored) {}
+                }
+
+                Bukkit.broadcastMessage("");
+                Bukkit.broadcastMessage("§8§m                                                        ");
+                Bukkit.broadcastMessage("§6§l  ✦ §e§lORDER §a§lDELIVERED §e§l✦");
+                Bukkit.broadcastMessage("§8§m                                                        ");
+                Bukkit.broadcastMessage("§f  §b§l▶ §fPlayer: §e§l" + playerName);
+                Bukkit.broadcastMessage("§f  §b§l▶ §fStore:  §a§l" + store);
+                Bukkit.broadcastMessage("§f  §b§l▶ §a§lSay §e§lGG §a§lfor §e§l" + playerName + " §a§l!");
+                Bukkit.broadcastMessage("§8§m                                                        ");
+                Bukkit.broadcastMessage("");
+            });
+
+            markDeliveredRTDB(finalDeliveryId);
+            getLogger().info("⚡ Delivered order " + finalDeliveryId + " to " + playerName);
+
+        } catch (Exception e) {
+            getLogger().warning("SSE handle error: " + e.getMessage());
+        }
+    }
+
+    private void markDeliveredRTDB(String deliveryId) {
+        try {
+            if (idToken == null) refreshTokenIfNeeded();
+            String urlStr = RTDB_URL + "/deliveries/" + ownerUID + "/" + deliveryId + ".json?auth=" + idToken;
+            String body = "{\"delivered\":true,\"deliveredAt\":" + System.currentTimeMillis() + "}";
+            URL url = new URL(urlStr);
+            HttpURLConnection c = (HttpURLConnection) url.openConnection();
+            c.setRequestMethod("PATCH");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            try (OutputStream o = c.getOutputStream()) {
+                o.write(body.getBytes(StandardCharsets.UTF_8));
+            }
+            int code = c.getResponseCode();
+            if (code != 200) getLogger().warning("markDelivered HTTP " + code);
+        } catch (Exception e) {
+            getLogger().warning("markDelivered error: " + e.getMessage());
+        }
+    }
+
+    // ═══════════════════════════════════════════════
+    // COMMANDS
+    // ═══════════════════════════════════════════════
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
         if (!cmd.getName().equalsIgnoreCase("abex")) return false;
@@ -137,23 +315,20 @@ public class AbexDelivery extends JavaPlugin {
                         ownerUID = newOwnerUID;
                         saveData();
                         deleteSetupEntry();
-                        getLogger().info("Got credentials. Email: " + email);
                         Bukkit.broadcastMessage("§a§l[AbexDelivery] §r§aConnected to: §e" + storeId);
-                        getLogger().info("Waiting 10 seconds for Firebase account activation...");
                         Bukkit.getScheduler().runTaskLaterAsynchronously(this, () -> {
                             if (signIn()) {
                                 isSetupMode = false;
                                 setupCode = null;
-                                startDeliveryPolling();
-                                Bukkit.broadcastMessage("§a§l[AbexDelivery] §r§aLogin successful! Plugin is live.");
+                                startRTDBStream();
+                                Bukkit.broadcastMessage("§a§l[AbexDelivery] §r§aLogin successful! Plugin is live. ⚡");
                             } else {
-                                getLogger().warning("First login failed. Retrying in 20 seconds...");
                                 Bukkit.getScheduler().runTaskLaterAsynchronously(this, () -> {
                                     if (signIn()) {
                                         isSetupMode = false;
                                         setupCode = null;
-                                        startDeliveryPolling();
-                                        Bukkit.broadcastMessage("§a§l[AbexDelivery] §r§aLogin successful! Plugin is live.");
+                                        startRTDBStream();
+                                        Bukkit.broadcastMessage("§a§l[AbexDelivery] §r§aLogin successful! Plugin is live. ⚡");
                                     } else {
                                         Bukkit.broadcastMessage("§c[AbexDelivery] Login failed. Run /abex reset then /abex setup again.");
                                         isSetupMode = false;
@@ -174,6 +349,8 @@ public class AbexDelivery extends JavaPlugin {
         email = null; password = null; storeId = null; ownerUID = null;
         idToken = null; refreshToken = null; tokenExpiry = 0;
         isSetupMode = false;
+        processedIds.clear();
+        stopRTDBStream();
         if (setupCode != null) { deleteSetupEntry(); setupCode = null; }
         File dataFile = new File(getDataFolder(), "data.yml");
         if (dataFile.exists()) dataFile.delete();
@@ -189,12 +366,16 @@ public class AbexDelivery extends JavaPlugin {
         s.sendMessage("§7Store: §f" + storeId);
         s.sendMessage("§7Email: §f" + email);
         if (idToken != null && System.currentTimeMillis() < tokenExpiry) {
-            s.sendMessage("§7Status: §a§lCONNECTED ✓");
+            s.sendMessage("§7Auth: §a§lCONNECTED ✓");
         } else {
-            s.sendMessage("§7Status: §eLogged out (will retry)");
+            s.sendMessage("§7Auth: §eLogged out (will retry)");
         }
+        s.sendMessage("§7Stream: " + (streaming ? "§a§lLIVE ⚡" : "§cOffline"));
     }
 
+    // ═══════════════════════════════════════════════
+    // AUTH
+    // ═══════════════════════════════════════════════
     private boolean signIn() {
         try {
             URL url = new URL("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=" + API_KEY);
@@ -245,113 +426,9 @@ public class AbexDelivery extends JavaPlugin {
         } catch (Exception e) { return signIn(); }
     }
 
-    private void pollDeliveries() {
-        if (!refreshTokenIfNeeded()) return;
-        try {
-            String urlStr = "https://firestore.googleapis.com/v1/projects/" + PROJECT_ID
-                    + "/databases/(default)/documents:runQuery";
-            String queryJson = "{"
-                + "\"structuredQuery\":{"
-                +   "\"from\":[{\"collectionId\":\"deliveries\"}],"
-                +   "\"where\":{"
-                +     "\"compositeFilter\":{"
-                +       "\"op\":\"AND\","
-                +       "\"filters\":["
-                +         "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"ownerUID\"},"
-                +           "\"op\":\"EQUAL\",\"value\":{\"stringValue\":\"" + esc(ownerUID) + "\"}}},"
-                +         "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"storeId\"},"
-                +           "\"op\":\"EQUAL\",\"value\":{\"stringValue\":\"" + esc(storeId) + "\"}}},"
-                +         "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"delivered\"},"
-                +           "\"op\":\"EQUAL\",\"value\":{\"booleanValue\":false}}}"
-                +       "]}}}"
-                + "}";
-            URL url = new URL(urlStr);
-            HttpURLConnection c = (HttpURLConnection) url.openConnection();
-            c.setRequestMethod("POST");
-            c.setDoOutput(true);
-            c.setRequestProperty("Content-Type", "application/json");
-            c.setRequestProperty("Authorization", "Bearer " + idToken);
-            try (OutputStream o = c.getOutputStream()) { o.write(queryJson.getBytes(StandardCharsets.UTF_8)); }
-            if (c.getResponseCode() != 200) return;
-            processResults(readAll(c.getInputStream()));
-        } catch (Exception e) { getLogger().warning("Poll error: " + e.getMessage()); }
-    }
-
-    private void processResults(String json) {
-        Matcher m = Pattern.compile("\"name\"\\s*:\\s*\"projects/[^\"]+/documents/deliveries/([^\"]+)\"").matcher(json);
-        Set<String> ids = new LinkedHashSet<>();
-        while (m.find()) ids.add(m.group(1));
-        for (String id : ids) executeOrder(id, json);
-    }
-
-    private void executeOrder(String docId, String json) {
-        try {
-            int pos = json.indexOf("deliveries/" + docId);
-            if (pos < 0) return;
-            String chunk = json.substring(pos, Math.min(json.length(), pos + 5000));
-            List<String> cmds = extractStringArray(chunk, "commands");
-            if (cmds.isEmpty()) return;
-            
-            String username = jsonValue(chunk, "username");
-            final String playerName = (username != null && !username.isEmpty()) ? username : "Player";
-            String storeName = jsonValue(chunk, "storeId");
-            final String store = (storeName != null && !storeName.isEmpty()) ? storeName : "Store";
-            
-            Bukkit.getScheduler().runTask(this, () -> {
-                // Execute commands
-                for (String raw : cmds) {
-                    String cmd = raw.startsWith("/") ? raw.substring(1) : raw;
-                    try { Bukkit.dispatchCommand(Bukkit.getConsoleSender(), cmd); }
-                    catch (Exception ex) { getLogger().warning("Cmd failed: " + cmd); }
-                }
-                
-                // 🔔🎵 Play sound to ALL online players
-                for (Player p : Bukkit.getOnlinePlayers()) {
-                    try {
-                        p.playSound(p.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.0f);
-                        p.playSound(p.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 1.0f, 1.5f);
-                    } catch (Exception ignored) {}
-                }
-                
-                // 🎨🎉 Full Color + Bold Broadcast Message
-                Bukkit.broadcastMessage("");
-                Bukkit.broadcastMessage("§8§m                                                        ");
-                Bukkit.broadcastMessage("§6§l  ✦ §e§lORDER §a§lDELIVERED §e§l✦");
-                Bukkit.broadcastMessage("§8§m                                                        ");
-                Bukkit.broadcastMessage("§f  §b§l▶ §fPlayer: §e§l" + playerName);
-                Bukkit.broadcastMessage("§f  §b§l▶ §fStore:  §a§l" + store);
-                Bukkit.broadcastMessage("§f  §b§l▶ §a§lSay §e§lGG §a§lfor §e§l" + playerName + " §a§l!");
-                Bukkit.broadcastMessage("§8§m                                                        ");
-                Bukkit.broadcastMessage("");
-                
-                getLogger().info("Delivered order " + docId + " to " + playerName + " from store " + store);
-            });
-            markDelivered(docId);
-        } catch (Exception e) {
-            getLogger().warning("Exec error: " + e.getMessage());
-        }
-    }
-
-    private void markDelivered(String docId) throws IOException {
-        String urlStr = "https://firestore.googleapis.com/v1/projects/" + PROJECT_ID
-                + "/databases/(default)/documents/deliveries/" + docId
-                + "?updateMask.fieldPaths=delivered&updateMask.fieldPaths=deliveredAt";
-        String body = "{\"fields\":{\"delivered\":{\"booleanValue\":true},"
-                    + "\"deliveredAt\":{\"integerValue\":\"" + System.currentTimeMillis() + "\"}}}";
-        URL url = new URL(urlStr);
-        HttpURLConnection c = (HttpURLConnection) url.openConnection();
-        c.setRequestMethod("POST");
-        c.setRequestProperty("X-HTTP-Method-Override", "PATCH");
-        c.setDoOutput(true);
-        c.setRequestProperty("Content-Type", "application/json");
-        c.setRequestProperty("Authorization", "Bearer " + idToken);
-        try (OutputStream o = c.getOutputStream()) { o.write(body.getBytes(StandardCharsets.UTF_8)); }
-        int code = c.getResponseCode();
-        if (code != 200 && code != 201) {
-            getLogger().warning("markDelivered HTTP " + code);
-        }
-    }
-
+    // ═══════════════════════════════════════════════
+    // SETUP ENTRY (Firestore REST)
+    // ═══════════════════════════════════════════════
     private boolean createSetupEntry() {
         try {
             String url = "https://firestore.googleapis.com/v1/projects/" + PROJECT_ID
@@ -391,6 +468,9 @@ public class AbexDelivery extends JavaPlugin {
         } catch (Exception ignored) {}
     }
 
+    // ═══════════════════════════════════════════════
+    // DATA PERSISTENCE
+    // ═══════════════════════════════════════════════
     private void loadData() {
         File dataFile = new File(getDataFolder(), "data.yml");
         if (!dataFile.exists()) return;
@@ -401,7 +481,6 @@ public class AbexDelivery extends JavaPlugin {
             password = props.getProperty("password");
             storeId = props.getProperty("store-id");
             ownerUID = props.getProperty("owner-uid");
-            interval = Integer.parseInt(props.getProperty("poll-interval-seconds", "120"));
         } catch (Exception e) { getLogger().warning("Failed to load data.yml"); }
     }
 
@@ -414,13 +493,15 @@ public class AbexDelivery extends JavaPlugin {
             props.setProperty("password", password);
             props.setProperty("store-id", storeId);
             props.setProperty("owner-uid", ownerUID);
-            props.setProperty("poll-interval-seconds", String.valueOf(interval));
             try (FileOutputStream out = new FileOutputStream(dataFile)) {
                 props.store(out, "AbexDelivery Connection Data - DO NOT SHARE");
             }
         } catch (Exception e) { getLogger().warning("Failed to save data.yml"); }
     }
 
+    // ═══════════════════════════════════════════════
+    // JSON HELPERS
+    // ═══════════════════════════════════════════════
     private String randomCode(int len) {
         String chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
         StringBuilder sb = new StringBuilder();
@@ -429,12 +510,19 @@ public class AbexDelivery extends JavaPlugin {
         return sb.toString();
     }
 
-    // ─── JSON Parser (both flat + Firestore nested format) ───
     private String jsonValue(String j, String k) {
         Matcher m1 = Pattern.compile("\"" + Pattern.quote(k) + "\"\\s*:\\s*\\{\\s*\"stringValue\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"").matcher(j);
         if (m1.find()) return m1.group(1).replace("\\\"", "\"").replace("\\\\", "\\");
         Matcher m2 = Pattern.compile("\"" + Pattern.quote(k) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"").matcher(j);
         return m2.find() ? m2.group(1).replace("\\\"", "\"").replace("\\\\", "\\") : null;
+    }
+
+    private Boolean extractBoolean(String j, String k) {
+        Matcher m1 = Pattern.compile("\"" + Pattern.quote(k) + "\"\\s*:\\s*\\{\\s*\"booleanValue\"\\s*:\\s*(true|false)").matcher(j);
+        if (m1.find()) return Boolean.parseBoolean(m1.group(1));
+        Matcher m2 = Pattern.compile("\"" + Pattern.quote(k) + "\"\\s*:\\s*(true|false)").matcher(j);
+        if (m2.find()) return Boolean.parseBoolean(m2.group(1));
+        return null;
     }
 
     private List<String> extractStringArray(String j, String k) {
@@ -446,9 +534,10 @@ public class AbexDelivery extends JavaPlugin {
         int arrEnd = j.indexOf(']', arrStart);
         if (arrEnd < 0) return out;
         String arrayContent = j.substring(arrStart + 1, arrEnd);
-        Matcher m = Pattern.compile("\"stringValue\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"").matcher(arrayContent);
-        while (m.find()) {
-            String v = m.group(1).replace("\\\"", "\"").replace("\\\\", "\\").replace("\\n", "\n");
+        Matcher mFlat = Pattern.compile("\"((?:\\\\.|[^\"\\\\])*)\"").matcher(arrayContent);
+        while (mFlat.find()) {
+            String v = mFlat.group(1).replace("\\\"", "\"").replace("\\\\", "\\").replace("\\n", "\n");
+            if (v.equals("stringValue") || v.equals("mapValue") || v.equals("fields")) continue;
             out.add(v);
         }
         return out;
@@ -466,5 +555,8 @@ public class AbexDelivery extends JavaPlugin {
     }
 
     @Override
-    public void onDisable() { idToken = null; refreshToken = null; }
+    public void onDisable() {
+        stopRTDBStream();
+        idToken = null; refreshToken = null;
+    }
 }
