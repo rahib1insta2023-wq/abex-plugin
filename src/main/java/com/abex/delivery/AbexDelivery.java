@@ -58,7 +58,7 @@ public class AbexDelivery extends JavaPlugin {
     }
 
     // ═══════════════════════════════════════════════
-    // RTDB SSE STREAMING (Instant delivery, 0 idle cost)
+    // RTDB SSE STREAMING
     // ═══════════════════════════════════════════════
     private void startRTDBStream() {
         stopRTDBStream();
@@ -212,21 +212,40 @@ public class AbexDelivery extends JavaPlugin {
         }
     }
 
+    // ═══════════════════════════════════════════════
+    // ✅ FIXED: markDeliveredRTDB — PATCH → PUT
+    // ═══════════════════════════════════════════════
     private void markDeliveredRTDB(String deliveryId) {
         try {
             if (idToken == null) refreshTokenIfNeeded();
-            String urlStr = RTDB_URL + "/deliveries/" + ownerUID + "/" + deliveryId + ".json?auth=" + idToken;
-            String body = "{\"delivered\":true,\"deliveredAt\":" + System.currentTimeMillis() + "}";
-            URL url = new URL(urlStr);
-            HttpURLConnection c = (HttpURLConnection) url.openConnection();
-            c.setRequestMethod("PATCH");
-            c.setDoOutput(true);
-            c.setRequestProperty("Content-Type", "application/json");
-            try (OutputStream o = c.getOutputStream()) {
-                o.write(body.getBytes(StandardCharsets.UTF_8));
+
+            // ─── PUT delivered: true ───
+            String url1 = RTDB_URL + "/deliveries/" + ownerUID + "/" + deliveryId + "/delivered.json?auth=" + idToken;
+            URL u1 = new URL(url1);
+            HttpURLConnection c1 = (HttpURLConnection) u1.openConnection();
+            c1.setRequestMethod("PUT");
+            c1.setDoOutput(true);
+            c1.setRequestProperty("Content-Type", "application/json");
+            try (OutputStream o = c1.getOutputStream()) {
+                o.write("true".getBytes(StandardCharsets.UTF_8));
             }
-            int code = c.getResponseCode();
-            if (code != 200) getLogger().warning("markDelivered HTTP " + code);
+            int code1 = c1.getResponseCode();
+            if (code1 != 200) getLogger().warning("markDelivered(delivered) HTTP " + code1);
+
+            // ─── PUT deliveredAt: timestamp ───
+            String url2 = RTDB_URL + "/deliveries/" + ownerUID + "/" + deliveryId + "/deliveredAt.json?auth=" + idToken;
+            URL u2 = new URL(url2);
+            HttpURLConnection c2 = (HttpURLConnection) u2.openConnection();
+            c2.setRequestMethod("PUT");
+            c2.setDoOutput(true);
+            c2.setRequestProperty("Content-Type", "application/json");
+            try (OutputStream o = c2.getOutputStream()) {
+                o.write(String.valueOf(System.currentTimeMillis()).getBytes(StandardCharsets.UTF_8));
+            }
+            int code2 = c2.getResponseCode();
+            if (code2 != 200) getLogger().warning("markDelivered(deliveredAt) HTTP " + code2);
+
+            getLogger().info("✅ Marked delivery " + deliveryId + " as delivered");
         } catch (Exception e) {
             getLogger().warning("markDelivered error: " + e.getMessage());
         }
@@ -427,7 +446,7 @@ public class AbexDelivery extends JavaPlugin {
     }
 
     // ═══════════════════════════════════════════════
-    // SETUP ENTRY (Firestore REST)
+    // SETUP ENTRY
     // ═══════════════════════════════════════════════
     private boolean createSetupEntry() {
         try {
