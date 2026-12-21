@@ -4,8 +4,11 @@ import org.bukkit.Bukkit;
 import org.bukkit.Sound;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
+
+import com.google.gson.*;
 
 import java.io.*;
 import java.net.HttpURLConnection;
@@ -35,6 +38,7 @@ public class AbexDelivery extends JavaPlugin {
     @Override
     public void onEnable() {
         loadData();
+        startExpiryTimer();
         if (email == null || storeId == null || ownerUID == null) {
             getLogger().info("========================================");
             getLogger().info(" AbexDelivery - Not Connected Yet");
@@ -146,50 +150,41 @@ public class AbexDelivery extends JavaPlugin {
                 idToken = null;
                 return;
             }
-            String path = jsonValue(data, "path");
-            if (path == null) return;
+            JsonObject event = new JsonParser().parse(data).getAsJsonObject();
+            String path = event.get("path").getAsString();
+            JsonElement body = event.get("data");
+            if (body == null || !body.isJsonObject()) return;
 
-            String deliveryId = null;
-            if (!path.equals("/") && path.length() > 1) {
-                String trimmed = path.startsWith("/") ? path.substring(1) : path;
-                if (trimmed.contains("/")) {
-                    trimmed = trimmed.substring(0, trimmed.indexOf("/"));
+            if (path.equals("/")) {
+                // connect/reconnect: all waiting deliveries, oldest first
+                Map<String, JsonElement> all = new TreeMap<>();
+                for (Map.Entry<String, JsonElement> e : body.getAsJsonObject().entrySet()) all.put(e.getKey(), e.getValue());
+                for (Map.Entry<String, JsonElement> e : all.entrySet()) {
+                    deliver(e.getKey(), e.getValue());
                 }
-                deliveryId = trimmed;
+            } else if (path.indexOf('/', 1) < 0) {
+                deliver(path.substring(1), body);
             }
+        } catch (Exception e) {
+            getLogger().warning("SSE handle error: " + e.getMessage());
+        }
+    }
 
-            if (deliveryId == null || deliveryId.isEmpty()) return;
-            if (processedIds.contains(deliveryId)) return;
+    private void deliver(String deliveryId, JsonElement element) {
+        if (element == null || !element.isJsonObject()) return;
+        JsonObject d = element.getAsJsonObject();
+        if (d.has("delivered") && d.get("delivered").getAsBoolean()) return;
+        List<String> cmds = strings(d, "commands");
+        if (cmds.isEmpty() || !processedIds.add(deliveryId)) return;
 
-            Boolean delivered = extractBoolean(data, "delivered");
-            if (delivered != null && delivered) {
-                processedIds.add(deliveryId);
-                return;
-            }
+        final String playerName = text(d, "username", "Player");
+        final String store = text(d, "storeName", storeId);
+        List<String> itemNames = strings(d, "itemNames");
+        final String itemsText = itemNames.isEmpty() ? "Unknown" : String.join(", ", itemNames);
 
-            List<String> cmds = extractStringArray(data, "commands");
-            if (cmds.isEmpty()) return;
-
-            String username = jsonValue(data, "username");
-            final String playerName = (username != null && !username.isEmpty()) ? username : "Player";
-            String storeName = jsonValue(data, "storeName");
-            final String store = (storeName != null && !storeName.isEmpty()) ? storeName : storeId;
-
-            // ✅ NEW: Item names collect
-            List<String> itemNames = extractStringArray(data, "itemNames");
-            final String itemsText = itemNames.isEmpty() ? "Unknown" : String.join(", ", itemNames);
-
-            final String finalDeliveryId = deliveryId;
-
-            processedIds.add(deliveryId);
-
-            Bukkit.getScheduler().runTask(this, () -> {
-                for (String raw : cmds) {
-                    String cmd = raw.startsWith("/") ? raw.substring(1) : raw;
-                    cmd = cmd.replace("{player}", playerName);
-                    try { Bukkit.dispatchCommand(Bukkit.getConsoleSender(), cmd); }
-                    catch (Exception ex) { getLogger().warning("Cmd failed: " + cmd); }
-                }
+        Bukkit.getScheduler().runTask(this, () -> {
+            for (String raw : cmds) run(raw.replace("{player}", playerName));
+            addExpiries(d, playerName);
 
                 for (Player p : Bukkit.getOnlinePlayers()) {
                     try {
@@ -208,14 +203,65 @@ public class AbexDelivery extends JavaPlugin {
                 Bukkit.broadcastMessage("§f  §b§l▶ §a§lSay §e§lGG §a§lfor §e§l" + playerName + " §a§l!");
                 Bukkit.broadcastMessage("§8§m                                                        ");
                 Bukkit.broadcastMessage("");
-            });
 
-            markDeliveredRTDB(finalDeliveryId);
-            getLogger().info("⚡ Delivered order " + finalDeliveryId + " to " + playerName);
+            Bukkit.getScheduler().runTaskAsynchronously(this, () -> markDeliveredRTDB(deliveryId));
+            getLogger().info("Delivered order " + deliveryId + " to " + playerName);
+        });
+    }
 
-        } catch (Exception e) {
-            getLogger().warning("SSE handle error: " + e.getMessage());
+    private void run(String raw) {
+        String cmd = raw.startsWith("/") ? raw.substring(1) : raw;
+        try { Bukkit.dispatchCommand(Bukkit.getConsoleSender(), cmd); }
+        catch (Exception ex) { getLogger().warning("Cmd failed: " + cmd); }
+    }
+
+    private static String text(JsonObject o, String key, String fallback) {
+        return o.has(key) && !o.get(key).getAsString().isEmpty() ? o.get(key).getAsString() : fallback;
+    }
+
+    private static List<String> strings(JsonObject o, String key) {
+        List<String> out = new ArrayList<>();
+        if (o.has(key) && o.get(key).isJsonArray()) {
+            for (JsonElement e : o.getAsJsonArray(key)) if (!e.isJsonNull()) out.add(e.getAsString());
         }
+        return out;
+    }
+
+    // ═══ RANK EXPIRY (saved in expiries.yml, survives restart) ═══
+    private void addExpiries(JsonObject d, String player) {
+        if (!d.has("expiries") || !d.get("expiries").isJsonArray()) return;
+        File file = new File(getDataFolder(), "expiries.yml");
+        YamlConfiguration y = YamlConfiguration.loadConfiguration(file);
+        for (JsonElement e : d.getAsJsonArray("expiries")) {
+            JsonObject x = e.getAsJsonObject();
+            // same player + same product bought again = time is added
+            String key = (player + "_" + text(x, "productId", "item")).replaceAll("[^A-Za-z0-9_-]", "-");
+            long from = Math.max(System.currentTimeMillis(), y.getLong(key + ".at", 0));
+            y.set(key + ".at", from + x.get("durationMs").getAsLong());
+            List<String> cmds = new ArrayList<>();
+            for (String c : strings(x, "commands")) cmds.add(c.replace("{player}", player));
+            y.set(key + ".commands", cmds);
+        }
+        try { y.save(file); }
+        catch (IOException ex) { getLogger().warning("Failed to save expiries.yml: " + ex.getMessage()); }
+    }
+
+    private void startExpiryTimer() {
+        Bukkit.getScheduler().runTaskTimer(this, () -> {
+            File file = new File(getDataFolder(), "expiries.yml");
+            if (!file.exists()) return;
+            YamlConfiguration y = YamlConfiguration.loadConfiguration(file);
+            boolean changed = false;
+            for (String key : y.getKeys(false)) {
+                if (y.getLong(key + ".at") > System.currentTimeMillis()) continue;
+                for (String c : y.getStringList(key + ".commands")) run(c);
+                y.set(key, null);
+                changed = true;
+            }
+            if (!changed) return;
+            try { y.save(file); }
+            catch (IOException ex) { getLogger().warning("Failed to save expiries.yml: " + ex.getMessage()); }
+        }, 200L, 600L);
     }
 
     // ═══════════════════════════════════════════════
@@ -540,32 +586,6 @@ public class AbexDelivery extends JavaPlugin {
         if (m1.find()) return m1.group(1).replace("\\\"", "\"").replace("\\\\", "\\");
         Matcher m2 = Pattern.compile("\"" + Pattern.quote(k) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"").matcher(j);
         return m2.find() ? m2.group(1).replace("\\\"", "\"").replace("\\\\", "\\") : null;
-    }
-
-    private Boolean extractBoolean(String j, String k) {
-        Matcher m1 = Pattern.compile("\"" + Pattern.quote(k) + "\"\\s*:\\s*\\{\\s*\"booleanValue\"\\s*:\\s*(true|false)").matcher(j);
-        if (m1.find()) return Boolean.parseBoolean(m1.group(1));
-        Matcher m2 = Pattern.compile("\"" + Pattern.quote(k) + "\"\\s*:\\s*(true|false)").matcher(j);
-        if (m2.find()) return Boolean.parseBoolean(m2.group(1));
-        return null;
-    }
-
-    private List<String> extractStringArray(String j, String k) {
-        List<String> out = new ArrayList<>();
-        int keyIdx = j.indexOf("\"" + k + "\"");
-        if (keyIdx < 0) return out;
-        int arrStart = j.indexOf('[', keyIdx);
-        if (arrStart < 0) return out;
-        int arrEnd = j.indexOf(']', arrStart);
-        if (arrEnd < 0) return out;
-        String arrayContent = j.substring(arrStart + 1, arrEnd);
-        Matcher mFlat = Pattern.compile("\"((?:\\\\.|[^\"\\\\])*)\"").matcher(arrayContent);
-        while (mFlat.find()) {
-            String v = mFlat.group(1).replace("\\\"", "\"").replace("\\\\", "\\").replace("\\n", "\n");
-            if (v.equals("stringValue") || v.equals("mapValue") || v.equals("fields")) continue;
-            out.add(v);
-        }
-        return out;
     }
 
     private String readAll(InputStream in) throws IOException {
